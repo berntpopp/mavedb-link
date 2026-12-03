@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.3] - 2026-12-03
+
+### Changed
+
+- SQLite reliability and performance hardening: `RLock` + `BEGIN IMMEDIATE` read-write mapped-variant cache, bounded read-only mirror connection pool, LRU `fetched_at` pruning, re-vendored fleet conformance gates, and CI & Docker hardening (upstream mirror `data-2026-06-24-s4-r3` verified semantically unchanged).
+
 ## [0.10.2] - 2026-11-26
 
 ### Fixed
