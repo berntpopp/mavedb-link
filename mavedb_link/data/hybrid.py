@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from typing import Any
 
 from mavedb_link.api.client import MaveDBClient
@@ -32,6 +33,7 @@ from mavedb_link.data.repository import MirrorRepository
 
 #: Sentinel: "the mirror does not answer this read" (vs a real ``None`` payload).
 _MISS = object()
+_logger = logging.getLogger(__name__)
 
 
 class HybridClient(MaveDBClient):
@@ -241,11 +243,16 @@ class HybridClient(MaveDBClient):
         if self._mapped_cache is None:
             return None
         try:
-            hit = self._mapped_cache.get(score_set_urn)
+            hit = self._mapped_cache.get_with_fetched_at(score_set_urn)
             if hit is not None:  # a cache hit keeps its original fetch time (v1.2)
-                provenance.fetched(self._mapped_cache.fetched_at(score_set_urn))
-            return hit
+                items, fetched_at = hit
+                provenance.fetched(fetched_at)
+                return items
+            return None
         except Exception:
+            _logger.warning(
+                "Failed to read mapped-variant cache for %s", score_set_urn, exc_info=True
+            )
             return None
 
     def _mapped_cache_put(self, score_set_urn: str, items: list[dict[str, Any]]) -> None:
@@ -254,7 +261,9 @@ class HybridClient(MaveDBClient):
         try:
             self._mapped_cache.put(score_set_urn, items)
         except Exception:
-            return
+            _logger.warning(
+                "Failed to write mapped-variant cache for %s", score_set_urn, exc_info=True
+            )
 
     def _cached_vrs_for_hgvs(self, core: str, *, gene: str | None = None) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []

@@ -101,3 +101,77 @@ def test_gene_and_search(repo: MirrorRepository) -> None:
     assert [r["urn"] for r in hits] == [CALIBRATED_URN]
     by_target = repo.search_score_sets(None, targets=["UBE2I"])
     assert [r["urn"] for r in by_target] == [SCORE_SET_URN]
+
+
+def test_bounded_pool_pragmas_and_concurrency(repo: MirrorRepository) -> None:
+    import concurrent.futures
+    import threading
+
+    with repo._connection() as con:
+        assert con.execute("PRAGMA query_only").fetchone()[0] == 1
+        assert con.execute("PRAGMA temp_store").fetchone()[0] == 2
+        assert con.execute("PRAGMA cache_size").fetchone()[0] == -2000
+
+    barrier = threading.Barrier(8)
+
+    def worker(_idx: int) -> dict[str, object] | None:
+        barrier.wait()
+        return repo.score_set_record(SCORE_SET_URN)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        results = list(ex.map(worker, range(32)))
+
+    assert all(r is not None and r["urn"] == SCORE_SET_URN for r in results)
+    assert repo._created <= 4
+
+
+def test_pool_close_wakes_blocked_waiters_without_hanging(tmp_path: Path) -> None:
+    import threading
+
+    from mavedb_link.exceptions import DataUnavailableError
+
+    db_path = tmp_path / "mavedb.sqlite"
+    build_database(write_mini_dump(tmp_path), db_path, zenodo_record="18511521")
+    repo = MirrorRepository.open(db_path)
+    assert repo is not None
+
+    held = threading.Barrier(4 + 1)
+    release_holders = threading.Event()
+    waiter_started = threading.Barrier(2 + 1)
+    waiter_errors: list[BaseException] = []
+
+    def holder() -> None:
+        with repo._connection():
+            held.wait(timeout=5)
+            release_holders.wait(timeout=5)
+
+    def waiter() -> None:
+        waiter_started.wait(timeout=5)
+        try:
+            with repo._connection():
+                pass
+        except DataUnavailableError as exc:
+            waiter_errors.append(exc)
+
+    holders = [threading.Thread(target=holder) for _ in range(4)]
+    waiters = [threading.Thread(target=waiter) for _ in range(2)]
+    for t in holders:
+        t.start()
+    held.wait(timeout=5)
+    for t in waiters:
+        t.start()
+    waiter_started.wait(timeout=5)
+
+    threading.Event().wait(0.05)
+    repo.close()
+
+    for t in waiters:
+        t.join(timeout=3.0)
+        assert not t.is_alive(), "blocked waiter hung after repo.close()"
+
+    release_holders.set()
+    for t in holders:
+        t.join(timeout=3.0)
+        assert not t.is_alive()
+
+    assert len(waiter_errors) == 2

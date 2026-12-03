@@ -11,25 +11,57 @@ shim falls through to the live API on ``None``.
 from __future__ import annotations
 
 import json
+import queue
 import re
 import sqlite3
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from mavedb_link.constants import MIRROR_SCHEMA_VERSION as SCHEMA_VERSION
+from mavedb_link.exceptions import DataUnavailableError
 from mavedb_link.identifiers import vrs_allele_id
 
 #: FTS5 token pattern (alphanumerics; gene symbols, accessions, words).
 _TOKEN = re.compile(r"[A-Za-z0-9]+")
 
 
+_POOL_SIZE = 4
+_CLOSE_WAIT_S = 0.05
+
+
+def _open_readonly_conn(path: Path) -> sqlite3.Connection:
+    uri = f"{path.resolve().as_uri()}?mode=ro"
+    con = sqlite3.connect(uri, uri=True, check_same_thread=False)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA query_only=ON")
+    con.execute("PRAGMA temp_store=MEMORY")
+    con.execute("PRAGMA cache_size=-2000")
+    return con
+
+
 class MirrorRepository:
     """Read-only accessor over a built mirror database."""
 
-    def __init__(self, connection: sqlite3.Connection) -> None:
-        """Wrap an open read-only SQLite connection."""
-        self._con = connection
-        self._con.row_factory = sqlite3.Row
+    def __init__(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        db_path: Path | None = None,
+        pool_size: int = _POOL_SIZE,
+    ) -> None:
+        """Wrap an open read-only SQLite connection in a bounded pool."""
+        connection.row_factory = sqlite3.Row
+        self._db_path = db_path
+        self._pool_size = max(1, pool_size) if db_path is not None else 1
+        self._pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(maxsize=self._pool_size)
+        self._pool.put(connection)
+        self._created = 1
+        self._lock = threading.Lock()
+        self._closed = False
+        self._local = threading.local()
         self._facet_vocab: dict[str, set[str]] | None = None
 
     @classmethod
@@ -38,8 +70,7 @@ class MirrorRepository:
         path = Path(db_path)
         if not path.exists():
             return None
-        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=False)
-        con.row_factory = sqlite3.Row
+        con = _open_readonly_conn(path)
         try:
             row = con.execute("SELECT schema_version FROM meta WHERE id = 1").fetchone()
         except sqlite3.Error:
@@ -48,17 +79,90 @@ class MirrorRepository:
         if row is None or row["schema_version"] != SCHEMA_VERSION:
             con.close()
             return None
-        return cls(con)
+        return cls(con, db_path=path)
+
+    def _is_closed(self) -> bool:
+        return self._closed
+
+    @contextmanager
+    def _connection(self) -> Iterator[sqlite3.Connection]:
+        """Borrow a pooled read-only connection (re-entrant within the same thread)."""
+        active: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        if active is not None:
+            yield active
+            return
+
+        conn: sqlite3.Connection | None = None
+        need_create = False
+        with self._lock:
+            if self._is_closed():
+                raise DataUnavailableError("Cannot operate on a closed repository.")
+            try:
+                conn = self._pool.get_nowait()
+            except queue.Empty:
+                if self._db_path is not None and self._created < self._pool_size:
+                    self._created += 1
+                    need_create = True
+
+        if conn is None:
+            if need_create:
+                assert self._db_path is not None
+                try:
+                    conn = _open_readonly_conn(self._db_path)
+                except Exception:
+                    with self._lock:
+                        self._created -= 1
+                    raise
+                with self._lock:
+                    if self._is_closed():
+                        conn.close()
+                        raise DataUnavailableError("Cannot operate on a closed repository.")
+            else:
+                while True:
+                    try:
+                        conn = self._pool.get(timeout=_CLOSE_WAIT_S)
+                        break
+                    except queue.Empty:
+                        with self._lock:
+                            if self._is_closed():
+                                raise DataUnavailableError(
+                                    "Cannot operate on a closed repository."
+                                ) from None
+                with self._lock:
+                    if self._is_closed():
+                        conn.close()
+                        raise DataUnavailableError("Cannot operate on a closed repository.")
+
+        self._local.conn = conn
+        try:
+            yield conn
+        finally:
+            self._local.conn = None
+            with self._lock:
+                if self._is_closed():
+                    conn.close()
+                else:
+                    self._pool.put(conn)
 
     def close(self) -> None:
-        """Close the underlying connection (idempotent)."""
-        self._con.close()
+        """Close all pooled connections; any checked-out connection closes on return."""
+        conns: list[sqlite3.Connection] = []
+        with self._lock:
+            self._closed = True
+            while True:
+                try:
+                    conns.append(self._pool.get_nowait())
+                except queue.Empty:
+                    break
+        for conn in conns:
+            conn.close()
 
     # --- provenance -----------------------------------------------------------
 
     def meta(self) -> dict[str, Any]:
         """The single provenance row as a dict (dump_as_of, counts, zenodo_record…)."""
-        row = self._con.execute("SELECT * FROM meta WHERE id = 1").fetchone()
+        with self._connection() as con:
+            row = con.execute("SELECT * FROM meta WHERE id = 1").fetchone()
         return dict(row) if row is not None else {}
 
     # --- records --------------------------------------------------------------
@@ -81,21 +185,23 @@ class MirrorRepository:
         Serves the unfiltered experiments browse from the local table so it does
         not hit the slow, unpaged live ``/experiments/search``.
         """
-        rows = self._con.execute("SELECT record_json FROM experiment ORDER BY urn").fetchall()
+        with self._connection() as con:
+            rows = con.execute("SELECT record_json FROM experiment ORDER BY urn").fetchall()
         return [json.loads(r["record_json"]) for r in rows]
 
     def has_score_set(self, urn: str) -> bool:
         """Whether a score set is present in this snapshot."""
-        return (
-            self._con.execute("SELECT 1 FROM score_set WHERE urn = ?", (urn,)).fetchone()
-            is not None
-        )
+        with self._connection() as con:
+            return (
+                con.execute("SELECT 1 FROM score_set WHERE urn = ?", (urn,)).fetchone() is not None
+            )
 
     def _record(self, table: str, urn: str) -> dict[str, Any] | None:
-        row = self._con.execute(
-            f"SELECT record_json FROM {table} WHERE urn = ?",  # noqa: S608 (fixed table set)
-            (urn,),
-        ).fetchone()
+        with self._connection() as con:
+            row = con.execute(
+                f"SELECT record_json FROM {table} WHERE urn = ?",  # noqa: S608 (fixed table set)
+                (urn,),
+            ).fetchone()
         if row is None:
             return None
         loaded: dict[str, Any] = json.loads(row["record_json"])
@@ -112,10 +218,11 @@ class MirrorRepository:
         return self._csv_page(urn, "counts_csv", start, limit)
 
     def _csv_page(self, urn: str, column: str, start: int, limit: int) -> str | None:
-        row = self._con.execute(
-            f"SELECT {column} AS csv FROM score_set_data WHERE urn = ?",  # noqa: S608 (fixed cols)
-            (urn,),
-        ).fetchone()
+        with self._connection() as con:
+            row = con.execute(
+                f"SELECT {column} AS csv FROM score_set_data WHERE urn = ?",  # noqa: S608 (fixed cols)
+                (urn,),
+            ).fetchone()
         if row is None or row["csv"] is None:
             return None
         return _page_csv(row["csv"], start, limit)
@@ -124,11 +231,12 @@ class MirrorRepository:
 
     def distribution(self, urn: str) -> dict[str, Any] | None:
         """The precomputed distribution summary for a set, or None on miss."""
-        row = self._con.execute(
-            "SELECT n, min, max, mean, histogram_json, quantiles_json "
-            "FROM score_distribution WHERE score_set_urn = ?",
-            (urn,),
-        ).fetchone()
+        with self._connection() as con:
+            row = con.execute(
+                "SELECT n, min, max, mean, histogram_json, quantiles_json "
+                "FROM score_distribution WHERE score_set_urn = ?",
+                (urn,),
+            ).fetchone()
         if row is None:
             return None
         return {
@@ -155,34 +263,38 @@ class MirrorRepository:
         return self._mapped("score_set_urn", score_set_urn)
 
     def _mapped(self, column: str, value: str) -> list[dict[str, Any]]:
-        rows = self._con.execute(
-            f"SELECT * FROM mapped_variant WHERE {column} = ? "  # noqa: S608 (fixed column set)
-            "ORDER BY score_set_urn, variant_urn",
-            (value,),
-        ).fetchall()
+        with self._connection() as con:
+            rows = con.execute(
+                f"SELECT * FROM mapped_variant WHERE {column} = ? "  # noqa: S608 (fixed column set)
+                "ORDER BY score_set_urn, variant_urn",
+                (value,),
+            ).fetchall()
         return [_with_vrs_id(dict(r)) for r in rows]
 
     # --- gene + search --------------------------------------------------------
 
     def gene_score_set_urns(self, symbol: str) -> list[str]:
         """Score-set URNs targeting a gene symbol (case-insensitive), ordered."""
-        rows = self._con.execute(
-            "SELECT DISTINCT score_set_urn FROM gene_index WHERE gene_symbol_upper = ? "
-            "ORDER BY score_set_urn",
-            (symbol.strip().upper(),),
-        ).fetchall()
+        with self._connection() as con:
+            rows = con.execute(
+                "SELECT DISTINCT score_set_urn FROM gene_index WHERE gene_symbol_upper = ? "
+                "ORDER BY score_set_urn",
+                (symbol.strip().upper(),),
+            ).fetchall()
         return [r["score_set_urn"] for r in rows]
 
     def gene_score_sets(self, symbol: str) -> list[dict[str, Any]]:
         """Full score-set records targeting a gene symbol, ordered by URN."""
-        return self._records_for(self.gene_score_set_urns(symbol))
+        with self._connection():
+            return self._records_for(self.gene_score_set_urns(symbol))
 
     def gene_identity(self, symbol: str) -> dict[str, Any] | None:
         """Thin gene identity from the index (symbol + organism), or None if absent."""
-        row = self._con.execute(
-            "SELECT gene_symbol, organism FROM gene_index WHERE gene_symbol_upper = ? LIMIT 1",
-            (symbol.strip().upper(),),
-        ).fetchone()
+        with self._connection() as con:
+            row = con.execute(
+                "SELECT gene_symbol, organism FROM gene_index WHERE gene_symbol_upper = ? LIMIT 1",
+                (symbol.strip().upper(),),
+            ).fetchone()
         if row is None:
             return None
         out: dict[str, Any] = {"symbol": row["gene_symbol"]}
@@ -202,20 +314,21 @@ class MirrorRepository:
         core_v = core.strip()
         if not core_v:
             return []
-        if gene and gene.strip():
-            rows = self._con.execute(
-                "SELECT DISTINCT h.variant_urn, h.score_set_urn FROM hgvs_index h "
-                "JOIN gene_index g ON g.score_set_urn = h.score_set_urn "
-                "WHERE g.gene_symbol_upper = ? AND (h.hgvs_nt = ? OR h.hgvs_pro = ? "
-                "OR h.hgvs_splice = ?)",
-                (gene.strip().upper(), core_v, core_v, core_v),
-            ).fetchall()
-        else:
-            rows = self._con.execute(
-                "SELECT DISTINCT variant_urn, score_set_urn FROM hgvs_index "
-                "WHERE hgvs_nt = ? OR hgvs_pro = ? OR hgvs_splice = ?",
-                (core_v, core_v, core_v),
-            ).fetchall()
+        with self._connection() as con:
+            if gene and gene.strip():
+                rows = con.execute(
+                    "SELECT DISTINCT h.variant_urn, h.score_set_urn FROM hgvs_index h "
+                    "JOIN gene_index g ON g.score_set_urn = h.score_set_urn "
+                    "WHERE g.gene_symbol_upper = ? AND (h.hgvs_nt = ? OR h.hgvs_pro = ? "
+                    "OR h.hgvs_splice = ?)",
+                    (gene.strip().upper(), core_v, core_v, core_v),
+                ).fetchall()
+            else:
+                rows = con.execute(
+                    "SELECT DISTINCT variant_urn, score_set_urn FROM hgvs_index "
+                    "WHERE hgvs_nt = ? OR hgvs_pro = ? OR hgvs_splice = ?",
+                    (core_v, core_v, core_v),
+                ).fetchall()
         return [dict(r) for r in rows]
 
     def resolve_hgvs(
@@ -251,15 +364,16 @@ class MirrorRepository:
                 "WHERE h.hgvs_nt = ? OR h.hgvs_pro = ? OR h.hgvs_splice = ?"
             )
             params = (core_v, core_v, core_v)
-        for r in self._con.execute(sql, params).fetchall():
-            out[(r["variant_urn"], r["vrs_id"])] = dict(r)
-        for r in self._con.execute(  # genomic/accessioned: post-mapped HGVS columns
-            "SELECT variant_urn, score_set_urn, vrs_id FROM mapped_variant WHERE "
-            "post_mapped_hgvs_g = ? COLLATE NOCASE OR post_mapped_hgvs_c = ? COLLATE NOCASE "
-            "OR post_mapped_hgvs_p = ? COLLATE NOCASE",
-            (full_v, full_v, full_v),
-        ).fetchall():
-            out.setdefault((r["variant_urn"], r["vrs_id"]), dict(r))
+        with self._connection() as con:
+            for r in con.execute(sql, params).fetchall():
+                out[(r["variant_urn"], r["vrs_id"])] = dict(r)
+            for r in con.execute(  # genomic/accessioned: post-mapped HGVS columns
+                "SELECT variant_urn, score_set_urn, vrs_id FROM mapped_variant WHERE "
+                "post_mapped_hgvs_g = ? COLLATE NOCASE OR post_mapped_hgvs_c = ? COLLATE NOCASE "
+                "OR post_mapped_hgvs_p = ? COLLATE NOCASE",
+                (full_v, full_v, full_v),
+            ).fetchall():
+                out.setdefault((r["variant_urn"], r["vrs_id"]), dict(r))
         return sorted(
             (_with_vrs_id(r) for r in out.values()),
             key=lambda d: (d.get("score_set_urn") or "", d.get("variant_urn") or ""),
@@ -277,17 +391,18 @@ class MirrorRepository:
         Returns the full candidate set ordered by URN; ranking/faceting/paging stay
         in the service so mirror and live behave identically downstream.
         """
-        urns: set[str] | None = None
-        if text and text.strip():
-            urns = set(self._fts_urns(text))
-        if targets:
-            target_urns: set[str] = set()
-            for symbol in targets:
-                target_urns.update(self.gene_score_set_urns(symbol))
-            urns = target_urns if urns is None else (urns & target_urns)
-        if urns is None:
-            urns = set(self._all_score_set_urns())
-        records = self._records_for(sorted(urns))
+        with self._connection():
+            urns: set[str] | None = None
+            if text and text.strip():
+                urns = set(self._fts_urns(text))
+            if targets:
+                target_urns: set[str] = set()
+                for symbol in targets:
+                    target_urns.update(self.gene_score_set_urns(symbol))
+                urns = target_urns if urns is None else (urns & target_urns)
+            if urns is None:
+                urns = set(self._all_score_set_urns())
+            records = self._records_for(sorted(urns))
         if authors:
             wanted = [a.strip().lower() for a in authors if a.strip()]
             records = [r for r in records if _has_author(r, wanted)]
@@ -304,23 +419,24 @@ class MirrorRepository:
         publication author names, the field ``_has_author`` matches on).
         """
         if self._facet_vocab is None:
-            targets = {
-                r["gene_symbol_upper"]
-                for r in self._con.execute("SELECT DISTINCT gene_symbol_upper FROM gene_index")
-                if r["gene_symbol_upper"]
-            }
-            organisms = {
-                str(r["organism"]).strip().lower()
-                for r in self._con.execute("SELECT DISTINCT organism FROM gene_index")
-                if r["organism"]
-            }
-            authors: set[str] = set()
-            for (blob,) in self._con.execute("SELECT record_json FROM score_set"):
-                record = json.loads(blob)
-                for pub in record.get("primaryPublicationIdentifiers") or []:
-                    for author in pub.get("authors") or []:
-                        if author.get("name"):
-                            authors.add(str(author["name"]).strip().lower())
+            with self._connection() as con:
+                targets = {
+                    r["gene_symbol_upper"]
+                    for r in con.execute("SELECT DISTINCT gene_symbol_upper FROM gene_index")
+                    if r["gene_symbol_upper"]
+                }
+                organisms = {
+                    str(r["organism"]).strip().lower()
+                    for r in con.execute("SELECT DISTINCT organism FROM gene_index")
+                    if r["organism"]
+                }
+                authors: set[str] = set()
+                for (blob,) in con.execute("SELECT record_json FROM score_set"):
+                    record = json.loads(blob)
+                    for pub in record.get("primaryPublicationIdentifiers") or []:
+                        for author in pub.get("authors") or []:
+                            if author.get("name"):
+                                authors.add(str(author["name"]).strip().lower())
             self._facet_vocab = {
                 "targets": targets,
                 "organisms": organisms,
@@ -333,16 +449,19 @@ class MirrorRepository:
         if not tokens:
             return []
         query = " OR ".join(f"{t}*" for t in tokens)
-        try:
-            rows = self._con.execute(
-                "SELECT urn FROM score_set_fts WHERE score_set_fts MATCH ? ORDER BY rank", (query,)
-            ).fetchall()
-        except sqlite3.Error:
-            return []
+        with self._connection() as con:
+            try:
+                rows = con.execute(
+                    "SELECT urn FROM score_set_fts WHERE score_set_fts MATCH ? ORDER BY rank",
+                    (query,),
+                ).fetchall()
+            except sqlite3.Error:
+                return []
         return [r["urn"] for r in rows]
 
     def _all_score_set_urns(self) -> list[str]:
-        rows = self._con.execute("SELECT urn FROM score_set ORDER BY urn").fetchall()
+        with self._connection() as con:
+            rows = con.execute("SELECT urn FROM score_set ORDER BY urn").fetchall()
         return [r["urn"] for r in rows]
 
     def _records_for(self, urns: list[str]) -> list[dict[str, Any]]:

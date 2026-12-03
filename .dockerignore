@@ -34,6 +34,10 @@ docker/.env
 *.zst
 *.zst.sha256
 data
+datasets/
+corpus/
+output/
+outputs/
 *.zip
 *.txt.gz
 *.tsv.gz

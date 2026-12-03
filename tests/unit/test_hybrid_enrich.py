@@ -199,3 +199,19 @@ async def test_mapped_cache_status_reports_cache_stats(hybrid: HybridClient) -> 
     assert status["on_disk"] == 1
     assert status["lru_size"] == 1
     assert status["data_version"] == "1:v4"
+
+
+def test_mapped_cache_put_logs_warning_on_failure(
+    hybrid: HybridClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    assert hybrid._mapped_cache is not None
+
+    def boom(_urn: str, _items: list[dict[str, Any]]) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(hybrid._mapped_cache, "put", boom)
+    with caplog.at_level(logging.WARNING, logger="mavedb_link.data.hybrid"):
+        hybrid._mapped_cache_put(COMPLETE_URN, _mapped_items())
+    assert "Failed to write mapped-variant cache" in caplog.text

@@ -1,7 +1,7 @@
 .PHONY: help install lock upgrade sync \
         format format-check lint lint-ci lint-fix lint-loc lint-readme \
         typecheck test test-fast test-unit test-integration test-cov \
-        check ci-local vendor-check precommit clean \
+        check lint-all ci-local vendor-check precommit clean \
         dev mcp-serve smoke eval eval-baseline \
         docker-build docker-up docker-down docker-logs docker-url info
 
@@ -65,6 +65,7 @@ test-cov: ## Run tests with coverage
 
 check: format lint ## Format and lint
 
+lint-all: format-check lint-ci lint-loc lint-readme typecheck ## Run static checks (format, lint, typecheck)
 ci-local: format-check lint-ci lint-loc lint-readme typecheck test-fast ## Fast local CI-equivalent checks
 
 vendor-check: ## Verify the vendored GeneFoundry data contract bytes

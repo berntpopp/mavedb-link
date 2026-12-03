@@ -14,8 +14,10 @@ the mirror snapshot, so a refresh to a newer dump auto-invalidates stale rows.
 
 from __future__ import annotations
 
+import copy
 import json
 import sqlite3
+import threading
 from collections import OrderedDict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -37,6 +39,7 @@ CREATE TABLE IF NOT EXISTS mapped_variants (
 """
 
 _Items = list[dict[str, Any]]
+_CacheEntry = tuple[_Items, str | None]
 
 
 def mapped_cache_data_version(mirror_meta: dict[str, Any] | None) -> str:
@@ -58,10 +61,10 @@ class _LRU:
     def __init__(self, maxsize: int) -> None:
         """Initialise with a maximum entry count (``<= 0`` disables the LRU)."""
         self._maxsize = maxsize
-        self._store: OrderedDict[str, _Items] = OrderedDict()
+        self._store: OrderedDict[str, _CacheEntry] = OrderedDict()
 
-    def get(self, key: str) -> _Items | None:
-        """Return the cached value (moved to MRU), or ``None`` if absent."""
+    def get(self, key: str) -> _CacheEntry | None:
+        """Return the cached ``(items, fetched_at)`` (moved to MRU), or ``None`` if absent."""
         if self._maxsize <= 0:
             return None
         value = self._store.get(key)
@@ -70,7 +73,7 @@ class _LRU:
         self._store.move_to_end(key)
         return value
 
-    def set(self, key: str, value: _Items) -> None:
+    def set(self, key: str, value: _CacheEntry) -> None:
         """Insert/refresh a value, evicting the least-recently-used if full."""
         if self._maxsize <= 0:
             return
@@ -107,12 +110,40 @@ class MappedVariantCache:
         """Open (creating if needed) the cache database and the LRU layer."""
         self._data_version = data_version
         self._lru = _LRU(lru_sets)
+        self._lock = threading.RLock()
         self._closed = False
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-        self._con = sqlite3.connect(str(db_path), check_same_thread=False)
+        self._con = sqlite3.connect(
+            str(db_path),
+            check_same_thread=False,
+            isolation_level=None,
+        )
         self._con.execute("PRAGMA journal_mode=WAL")
+        self._con.execute("PRAGMA busy_timeout=5000")
         self._con.executescript(_SCHEMA)
-        self._con.commit()
+
+    def get_with_fetched_at(self, score_set_urn: str) -> _CacheEntry | None:
+        """Return ``(items, fetched_at_utc)``, or ``None`` on miss.
+
+        Checks the in-memory LRU first (returning a deep copy without querying SQLite),
+        then SQLite (warming the LRU on a disk hit).
+        """
+        with self._lock:
+            cached = self._lru.get(score_set_urn)
+            if cached is not None:
+                items, fetched_at = cached
+                return copy.deepcopy(items), fetched_at
+            row = self._con.execute(
+                "SELECT json, fetched_at FROM mapped_variants "
+                "WHERE score_set_urn = ? AND data_version = ?",
+                (score_set_urn, self._data_version),
+            ).fetchone()
+            if row is None:
+                return None
+            loaded: _Items = json.loads(row[0])
+            fetched_at = provenance.utc(row[1])
+            self._lru.set(score_set_urn, (copy.deepcopy(loaded), fetched_at))
+            return loaded, fetched_at
 
     def get(self, score_set_urn: str) -> _Items | None:
         """Return the cached raw mapped-variant list, or ``None`` on miss.
@@ -120,75 +151,90 @@ class MappedVariantCache:
         Checks the in-memory LRU first, then SQLite (warming the LRU on a disk
         hit). A stored empty list returns ``[]`` -- a recorded result, not a miss.
         """
-        cached = self._lru.get(score_set_urn)
-        if cached is not None:
-            return cached
-        row = self._con.execute(
-            "SELECT json FROM mapped_variants WHERE score_set_urn = ? AND data_version = ?",
-            (score_set_urn, self._data_version),
-        ).fetchone()
-        if row is None:
-            return None
-        items: _Items = json.loads(row[0])
-        self._lru.set(score_set_urn, items)
-        return items
+        hit = self.get_with_fetched_at(score_set_urn)
+        return hit[0] if hit is not None else None
 
     def fetched_at(self, score_set_urn: str) -> str | None:
         """When the set's rows were fetched from the live API (RFC 3339 UTC, ``Z``)."""
-        row = self._con.execute(
-            "SELECT fetched_at FROM mapped_variants WHERE score_set_urn = ? AND data_version = ?",
-            (score_set_urn, self._data_version),
-        ).fetchone()
-        return provenance.utc(row[0]) if row else None
+        with self._lock:
+            cached = self._lru.get(score_set_urn)
+            if cached is not None:
+                return cached[1]
+            row = self._con.execute(
+                "SELECT fetched_at FROM mapped_variants "
+                "WHERE score_set_urn = ? AND data_version = ?",
+                (score_set_urn, self._data_version),
+            ).fetchone()
+            return provenance.utc(row[0]) if row else None
 
     def put(self, score_set_urn: str, items: _Items) -> None:
         """Store ``items`` for a score set (replacing any existing entry)."""
         blob = json.dumps(items, ensure_ascii=False)
-        self._con.execute(
-            "INSERT INTO mapped_variants (score_set_urn, data_version, fetched_at, json) "
-            "VALUES (?, ?, ?, ?) ON CONFLICT (score_set_urn, data_version) DO UPDATE "
-            "SET fetched_at = excluded.fetched_at, json = excluded.json",
-            (score_set_urn, self._data_version, datetime.now(UTC).isoformat(), blob),
-        )
-        self._con.commit()
-        self._lru.set(score_set_urn, items)
+        now_iso = datetime.now(UTC).isoformat()
+        fetched_at = provenance.utc(now_iso)
+        with self._lock:
+            self._con.execute("BEGIN IMMEDIATE")
+            try:
+                self._con.execute(
+                    "INSERT INTO mapped_variants (score_set_urn, data_version, fetched_at, json) "
+                    "VALUES (?, ?, ?, ?) ON CONFLICT (score_set_urn, data_version) DO UPDATE "
+                    "SET fetched_at = excluded.fetched_at, json = excluded.json",
+                    (score_set_urn, self._data_version, now_iso, blob),
+                )
+                self._con.execute("COMMIT")
+            except BaseException:
+                if self._con.in_transaction:
+                    self._con.execute("ROLLBACK")
+                raise
+            self._lru.set(score_set_urn, (copy.deepcopy(items), fetched_at))
 
     def is_cached(self, score_set_urn: str) -> bool:
         """Whether a set has been enriched for the current data version."""
-        if self._lru.get(score_set_urn) is not None:
-            return True
-        return (
-            self._con.execute(
-                "SELECT 1 FROM mapped_variants WHERE score_set_urn = ? AND data_version = ?",
-                (score_set_urn, self._data_version),
-            ).fetchone()
-            is not None
-        )
+        with self._lock:
+            if self._lru.get(score_set_urn) is not None:
+                return True
+            return (
+                self._con.execute(
+                    "SELECT 1 FROM mapped_variants WHERE score_set_urn = ? AND data_version = ?",
+                    (score_set_urn, self._data_version),
+                ).fetchone()
+                is not None
+            )
 
     def stats(self) -> dict[str, Any]:
         """Summary: on-disk count for this version, LRU size, data version."""
-        row = self._con.execute(
-            "SELECT COUNT(*) FROM mapped_variants WHERE data_version = ?",
-            (self._data_version,),
-        ).fetchone()
-        return {
-            "on_disk": int(row[0]) if row else 0,
-            "lru_size": self._lru.size,
-            "data_version": self._data_version,
-        }
+        with self._lock:
+            row = self._con.execute(
+                "SELECT COUNT(*) FROM mapped_variants WHERE data_version = ?",
+                (self._data_version,),
+            ).fetchone()
+            return {
+                "on_disk": int(row[0]) if row else 0,
+                "lru_size": self._lru.size,
+                "data_version": self._data_version,
+            }
 
     def clear(self) -> int:
         """Delete every entry for the current data version; return the row count."""
-        cur = self._con.execute(
-            "DELETE FROM mapped_variants WHERE data_version = ?",
-            (self._data_version,),
-        )
-        self._con.commit()
-        self._lru.clear()
-        return cur.rowcount
+        with self._lock:
+            self._con.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self._con.execute(
+                    "DELETE FROM mapped_variants WHERE data_version = ?",
+                    (self._data_version,),
+                )
+                deleted = cur.rowcount
+                self._con.execute("COMMIT")
+            except BaseException:
+                if self._con.in_transaction:
+                    self._con.execute("ROLLBACK")
+                raise
+            self._lru.clear()
+            return deleted
 
     def close(self) -> None:
         """Close the SQLite connection (idempotent)."""
-        if not self._closed:
-            self._con.close()
-            self._closed = True
+        with self._lock:
+            if not self._closed:
+                self._con.close()
+                self._closed = True
