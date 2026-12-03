@@ -39,6 +39,7 @@ def _open_readonly_conn(path: Path) -> sqlite3.Connection:
     con.execute("PRAGMA query_only=ON")
     con.execute("PRAGMA temp_store=MEMORY")
     con.execute("PRAGMA cache_size=-2000")
+    con.execute("PRAGMA mmap_size=67108864")
     return con
 
 

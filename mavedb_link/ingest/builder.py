@@ -518,6 +518,9 @@ def _populate(
                     mapped_count += _insert_score_set(con, zf, zip_names, enriched)
         con.commit()
         con.execute("INSERT INTO score_set_fts (score_set_fts) VALUES ('optimize')")
+        from genefoundry_core.sqlite_pool import finalize_readonly_db
+
+        finalize_readonly_db(con)
         con.commit()
     finally:
         con.close()
@@ -572,6 +575,9 @@ def _write_meta(
                 round(time.monotonic() - started, 3),
             ),
         )
+        from genefoundry_core.sqlite_pool import finalize_readonly_db
+
+        finalize_readonly_db(con)
         con.commit()
     finally:
         con.close()

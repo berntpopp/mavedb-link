@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mavedb-link"
-version = "0.10.3"
+version = "0.10.4"
 description = "MCP/API server that grounds variant-effect work in MaveDB (multiplexed assays of variant effect)"
 readme = "README.md"
 license = { text = "MIT" }
@@ -37,6 +37,7 @@ dependencies = [
     "typer>=0.27.2,<1.0.0",
     "mcp[cli]>=2.3.0,<3.0.0",
     "fastmcp>=4.2.2,<5.0.0",
+    "genefoundry-core>=0.2.0,<1.0.0",
     "zstandard>=0.22.0,<1.0.0",
 ]
 
@@ -63,6 +64,9 @@ mavedb-link = "server:main"
 mavedb-link-mcp = "mcp_server:main"
 mavedb-link-data = "mavedb_link.ingest.cli:main"
 mavedb-link-cache = "mavedb_link.data.cache_cli:main"
+
+[tool.uv.sources]
+genefoundry-core = { url = "https://github.com/berntpopp/genefoundry-core/releases/download/v0.2.0/genefoundry_core-0.2.0-py3-none-any.whl" }
 
 [tool.hatch.build.targets.wheel]
 packages = ["mavedb_link"]

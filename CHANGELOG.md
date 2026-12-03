@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.4] - 2026-12-03
+
+### Changed
+
+- Adopt `genefoundry-core` v0.2.0: enable 64 MiB runtime `PRAGMA mmap_size`, build-time `finalize_readonly_db()` (`ANALYZE` + `PRAGMA optimize`), and `DataVersionHeaderMiddleware` (`X-GF-Data-Version`).
+
 ## [0.10.3] - 2026-12-03
 
 ### Changed
