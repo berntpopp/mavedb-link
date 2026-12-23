@@ -82,7 +82,7 @@ async def score_distribution(
     text, record = gathered[0], gathered[1]
     if isinstance(text, BaseException):
         raise text
-    _columns, rows = parse_scores_csv(text)
+    _columns, rows = await asyncio.to_thread(parse_scores_csv, text)  # up to 200k rows
     values = sorted(r["score"] for r in rows if isinstance(r.get("score"), (int, float)))
     if not values:
         raise NotFoundError(

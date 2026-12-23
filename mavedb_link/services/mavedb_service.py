@@ -27,7 +27,6 @@ from mavedb_link.constants import (
     MAX_MAPPED_LIMIT,
     MAX_SCORES_LIMIT,
     MAX_SEARCH_LIMIT,
-    SEARCH_FETCH_LIMIT,
 )
 from mavedb_link.data.hybrid import mapped_cache_status, mirror_status
 from mavedb_link.identifiers import (
@@ -43,10 +42,13 @@ from mavedb_link.services.calibration import (
     primary_classification,
     shape_calibrations,
 )
+from mavedb_link.services.score_set_query import (
+    matching_score_sets,
+    search_experiments_by_target,
+    target_experiment_urns,
+)
 from mavedb_link.services.scores import shape_scores
 from mavedb_link.services.search import (
-    apply_sparse_facets,
-    rank_by_target_match,
     rank_experiments_by_target,
     validate_facet_values,
 )
@@ -98,20 +100,20 @@ class MaveDBService:
         drops them — F9), surfacing an honest ``_meta.facet_excluded`` (DEF-3),
         then (3) pages the processed list. ``targets``/``authors`` stay server-side.
         """
-        validate_facet_values(self._client, targets, target_organism_names, authors, facet_mode)
+        await asyncio.to_thread(
+            validate_facet_values, self._client, targets, target_organism_names, authors, facet_mode
+        )
         capped = _clamp(limit, 1, MAX_SEARCH_LIMIT)
-        body: dict[str, Any] = {"published": published, "limit": SEARCH_FETCH_LIMIT}
-        for key, value in (("text", text), ("targets", targets), ("authors", authors)):
-            if value:
-                body[key] = value
-        resp = await self._client.post_json("/score-sets/search", json=body)
-        items, _ = _extract_items(
-            resp, ("scoreSets", "items", "results"), ("numScoreSets", "total", "count")
+        ranked, facet_excluded = await matching_score_sets(
+            self._client,
+            text,
+            published=published,
+            targets=targets,
+            target_organism_names=target_organism_names,
+            target_types=target_types,
+            authors=authors,
+            strict=facet_mode == "strict",
         )
-        kept, facet_excluded = apply_sparse_facets(
-            items, target_organism_names, target_types, strict=facet_mode == "strict"
-        )
-        ranked = rank_by_target_match(kept, text)
         total = len(ranked)
         page = ranked[offset : offset + capped]
         results = [shaping.shape_score_set(it, response_mode, listing=True) for it in page]
@@ -313,15 +315,20 @@ class MaveDBService:
         experiment ``targets`` facet is non-discriminating — grouped by parent
         experiment URN.
         """
-        validate_facet_values(self._client, targets, target_organism_names, authors)
+        await asyncio.to_thread(
+            validate_facet_values, self._client, targets, target_organism_names, authors
+        )
         capped = _clamp(limit, 1, MAX_SEARCH_LIMIT)
         if targets or target_organism_names or target_types:
-            return await self._search_experiments_by_target(
-                text=text,
+            return await search_experiments_by_target(
+                self._client,
+                text,
+                published=published,
                 targets=targets,
                 target_organism_names=target_organism_names,
                 target_types=target_types,
-                capped=capped,
+                authors=authors,
+                limit=capped,
                 offset=offset,
             )
         body: dict[str, Any] = {"published": published}
@@ -334,7 +341,7 @@ class MaveDBService:
         )
         reranked = False
         if text and looks_like_gene_symbol(text.strip()):
-            target_urns = await self._target_experiment_urns(text.strip())
+            target_urns = await target_experiment_urns(self._client, text.strip())
             if target_urns:
                 items = rank_experiments_by_target(items, target_urns)
                 reranked = True
@@ -349,81 +356,6 @@ class MaveDBService:
         if reranked:
             payload["reranked_by"] = "target_gene"
         return payload
-
-    async def _target_experiment_urns(self, symbol: str) -> set[str]:
-        """Experiment URNs whose score sets target ``symbol`` (best-effort; A2).
-
-        The experiment search endpoint has no target facet, so target-relevance is
-        derived from the score-set target search and projected to parent experiment
-        URNs. An upstream failure degrades to "no boost", never raises.
-        """
-        try:
-            resp = await self._client.post_json(
-                "/score-sets/search",
-                json={"published": True, "targets": [symbol], "limit": MAX_SEARCH_LIMIT},
-            )
-        except Exception:  # best-effort: the re-rank is an enhancement, not required
-            return set()
-        items, _ = _extract_items(
-            resp, ("scoreSets", "items", "results"), ("numScoreSets", "total", "count")
-        )
-        urns: set[str] = set()
-        for score_set in items:
-            if not isinstance(score_set, dict):
-                continue
-            exp = (score_set.get("experiment") or {}).get("urn") or score_set.get("experimentUrn")
-            if exp:
-                urns.add(exp)
-        return urns
-
-    async def _search_experiments_by_target(
-        self,
-        *,
-        text: str | None,
-        targets: list[str] | None,
-        target_organism_names: list[str] | None,
-        target_types: list[str] | None,
-        capped: int,
-        offset: int,
-    ) -> dict[str, Any]:
-        """Derive a target-faceted experiment list by grouping score-set hits."""
-        ss = await self.search_score_sets(
-            text,
-            targets=targets,
-            target_organism_names=target_organism_names,
-            target_types=target_types,
-            limit=MAX_SEARCH_LIMIT,
-            offset=0,
-            response_mode="compact",
-        )
-        groups: dict[str, list[str]] = {}
-        order: list[str] = []
-        for score_set in ss.get("results", []):
-            experiment_urn = score_set.get("experiment_urn")
-            if not experiment_urn:
-                continue
-            if experiment_urn not in groups:
-                groups[experiment_urn] = []
-                order.append(experiment_urn)
-            if score_set.get("urn"):
-                groups[experiment_urn].append(score_set["urn"])
-        entries = [
-            {
-                "urn": experiment_urn,
-                "score_set_urns": groups[experiment_urn],
-                "num_matching_score_sets": len(groups[experiment_urn]),
-                "source": "derived_from_target_search",
-            }
-            for experiment_urn in order
-        ]
-        total = len(entries)
-        page = entries[offset : offset + capped]
-        return {
-            "query": text,
-            "results": page,
-            "derived_from": "score_set_target_search",
-            **_page_block(total=total, returned=len(page), limit=capped, offset=offset),
-        }
 
     async def get_mapped_variants(
         self,
@@ -446,7 +378,9 @@ class MaveDBService:
         """
         score_set_urn = validate_score_set_urn(urn)
         capped = _clamp(limit, 1, MAX_MAPPED_LIMIT)
-        items = self._mirror_mapped_variants(score_set_urn, current_only, response_mode)
+        items = await asyncio.to_thread(
+            self._mirror_mapped_variants, score_set_urn, current_only, response_mode
+        )
         if items is None:
             items = await self._client.ensure_mapped_variants(score_set_urn)
             if current_only:
@@ -571,8 +505,8 @@ class MaveDBService:
         diag: dict[str, Any] = {"base_url": self._client.base_url}
         # Mirror status first, so it is reported even when the live API is down
         # (the mirror serves offline).
-        diag["mirror"] = mirror_status(self._client)
-        diag["cache"] = mapped_cache_status(self._client)
+        diag["mirror"] = await asyncio.to_thread(mirror_status, self._client)
+        diag["cache"] = await asyncio.to_thread(mapped_cache_status, self._client)
         try:
             version = await self._client.get_version()
         except Exception as exc:  # diagnostics REPORTS upstream failure, never raises

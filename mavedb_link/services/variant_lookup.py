@@ -143,16 +143,27 @@ async def _resolve_by_urn(
     return _wrap(score_set_urn, variant_urn, "variant_urn", [view], calibrations, response_mode)
 
 
+def _scan_page(text: str, query: str) -> tuple[list[dict[str, Any]], int]:
+    """The rows of one score-table page naming ``query``, and the page's row count."""
+    page = shape_scores(text, start=0, limit=VARIANT_SCAN_LIMIT)
+    return [r for r in page["rows"] if hgvs_matches(r, query)], page["returned"]
+
+
 async def _resolve_by_hgvs(
     client: MaveDBClient, score_set_urn: str, hgvs: str, response_mode: str
 ) -> dict[str, Any]:
     """Resolve a score-set URN + hgvs to the unified shape (table scan)."""
-    text = await client.get_text(
-        f"/score-sets/{score_set_urn}/scores", params={"start": 0, "limit": VARIANT_SCAN_LIMIT}
-    )
-    rows = shape_scores(text, start=0, limit=VARIANT_SCAN_LIMIT)["rows"]
     query = hgvs.lower()
-    matched = [r for r in rows if hgvs_matches(r, query)]
+    matched: list[dict[str, Any]] = []
+    start, returned = 0, VARIANT_SCAN_LIMIT
+    while returned >= VARIANT_SCAN_LIMIT:  # a full page: the table goes on
+        text = await client.get_text(
+            f"/score-sets/{score_set_urn}/scores",
+            params={"start": start, "limit": VARIANT_SCAN_LIMIT},
+        )
+        hits, returned = await asyncio.to_thread(_scan_page, text, query)
+        matched += hits
+        start += VARIANT_SCAN_LIMIT
     if not matched:
         protein = query.startswith("p.") or ":p." in query
         hint = (

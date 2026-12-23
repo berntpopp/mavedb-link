@@ -27,7 +27,7 @@ NO_STATE_URN = "urn:mavedb:00000003-a-1"
 
 @pytest.fixture
 def repo() -> MirrorRepository:
-    con = sqlite3.connect(":memory:")
+    con = sqlite3.connect(":memory:", check_same_thread=False)
     con.executescript(
         """
         CREATE TABLE meta (
