@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.5] - 2026-12-23
+
+### Changed
+
+- Adopt `genefoundry-core` 0.2.1, pinned by commit, and refresh all locked dependencies.
+- Bump `github/codeql-action` to v4.39.6; bound the container-security job at 30 minutes.
+
+### Fixed
+
+- `search_experiments` with target/organism/type facets counts every matching score set. It
+  read only the first 100, so `total` was far too low (71 instead of 976 for human targets).
+- `search_experiments` no longer ignores `authors` and `published` when a target facet is set.
+- `get_variant_score` by HGVS searches the whole score set; a variant past row 200,000 was
+  reported as `not_found`.
+- `drop_na_columns=true` works on mirror-served scores and counts, as it does live.
+- Mirror-served experiments report `num_score_sets` (it was null).
+- `get_classified_variants` rejects a `calibration_urn` that belongs to another score set
+  instead of labelling its classes with the requested one.
+- Mirror and mapped-cache queries and CSV parsing run off the event loop, so one large score
+  set no longer stalls other requests; the in-memory mapped-variant cache is bounded by rows.
+- The stdio transport now stops on SIGTERM and Ctrl-C; a handler meant for the HTTP server
+  swallowed both.
+
 ## [0.10.4] - 2026-12-03
 
 ### Changed
