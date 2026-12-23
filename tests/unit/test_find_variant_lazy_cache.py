@@ -27,7 +27,7 @@ VRS_ID = "ga4gh:VA.lazy"
 
 @pytest.fixture
 def repo() -> MirrorRepository:
-    con = sqlite3.connect(":memory:")
+    con = sqlite3.connect(":memory:", check_same_thread=False)
     con.executescript(
         """
         CREATE TABLE meta (

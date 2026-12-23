@@ -81,7 +81,7 @@ async def resolve_gene_identity(client: MaveDBClient, symbol: str) -> tuple[dict
         provenance.fetched(cached[1])
         return dict(cached[0]), "cache"
     thin_fn = getattr(client, "gene_identity", None)
-    thin = thin_fn(sym) if callable(thin_fn) else None
+    thin = await asyncio.to_thread(thin_fn, sym) if callable(thin_fn) else None
     try:
         raw = await asyncio.wait_for(
             client.get_json(f"/genes/{sym}", params={"limit": MAX_GENE_LIMIT, "offset": 0}),
@@ -165,13 +165,13 @@ async def _vrs_from_variant(client: MaveDBClient, variant_urn: str) -> str:
     # fetch. Duck-typed so a plain live client just falls through to the record read.
     from_mirror = getattr(client, "mapped_vrs_for_variant", None)
     if callable(from_mirror):
-        mirror_vrs = from_mirror(candidate)
+        mirror_vrs = await asyncio.to_thread(from_mirror, candidate)
         if mirror_vrs:
             return str(mirror_vrs)
         set_urn = score_set_urn_of_variant(candidate)
         if set_urn:
             await _warm_mapped_variants(client, [set_urn])
-            mirror_vrs = from_mirror(candidate)
+            mirror_vrs = await asyncio.to_thread(from_mirror, candidate)
         if mirror_vrs:
             return str(mirror_vrs)
     raw = await client.get_json(f"/variants/{candidate.replace('#', '%23')}")
@@ -305,7 +305,7 @@ async def _vrs_from_hgvs(
     core = hgvs_core(candidate)
     from_mirror = getattr(client, "vrs_for_hgvs", None)
     if callable(from_mirror):
-        rows = from_mirror(core, candidate.lower(), gene=gene)
+        rows = await asyncio.to_thread(from_mirror, core, candidate.lower(), gene=gene)
         vrs = _distinct_vrs(rows)
         if vrs:
             if len(vrs) > 1 and not (gene and gene.strip()):
@@ -316,9 +316,9 @@ async def _vrs_from_hgvs(
                 )
             return vrs, False
         if gene and gene.strip():
-            urns = _gene_score_set_urns(client, gene.strip())
+            urns = await asyncio.to_thread(_gene_score_set_urns, client, gene.strip())
             await _warm_mapped_variants(client, urns)
-            rows = from_mirror(core, candidate.lower(), gene=gene)
+            rows = await asyncio.to_thread(from_mirror, core, candidate.lower(), gene=gene)
             vrs = _distinct_vrs(rows)
             if vrs:
                 return vrs, False
@@ -515,6 +515,14 @@ async def get_classified_variants(
     if calibration_urn:
         calib = validate_urn(calibration_urn, "calibration", field="calibration_urn")
         calibration = await client.get_json(f"/score-calibrations/{calib}")
+        owner = calibration.get("scoreSetUrn") if isinstance(calibration, dict) else None
+        if owner and owner != score_set_urn:
+            raise InvalidInputError(
+                "calibration_urn belongs to a different score set than urn. Omit it to use "
+                "the primary calibration, or pick one from get_score_set at "
+                "response_mode='full'.",
+                field="calibration_urn",
+            )
     else:
         calibration = await client.get_json(
             f"/score-calibrations/score-set/{score_set_urn}/primary"

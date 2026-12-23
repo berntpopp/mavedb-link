@@ -55,12 +55,19 @@ def mapped_cache_data_version(mirror_meta: dict[str, Any] | None) -> str:
     return f"{MAPPED_CACHE_VERSION}:{marker}"
 
 
+#: Rows the LRU may hold in total. A row costs ~5 KB as Python objects and a set can
+#: carry 100k+, so an entry count alone would let the LRU outgrow the 1 GiB container.
+_LRU_MAX_ROWS = 20_000
+
+
 class _LRU:
     """A tiny insertion/access-ordered LRU (no TTL: disk is authoritative)."""
 
-    def __init__(self, maxsize: int) -> None:
-        """Initialise with a maximum entry count (``<= 0`` disables the LRU)."""
+    def __init__(self, maxsize: int, max_rows: int = _LRU_MAX_ROWS) -> None:
+        """Initialise with a maximum entry count (``<= 0`` disables the LRU) and row count."""
         self._maxsize = maxsize
+        self._max_rows = max_rows
+        self._rows = 0
         self._store: OrderedDict[str, _CacheEntry] = OrderedDict()
 
     def get(self, key: str) -> _CacheEntry | None:
@@ -77,14 +84,19 @@ class _LRU:
         """Insert/refresh a value, evicting the least-recently-used if full."""
         if self._maxsize <= 0:
             return
+        previous = self._store.pop(key, None)
+        if previous is not None:
+            self._rows -= len(previous[0])
         self._store[key] = value
-        self._store.move_to_end(key)
-        while len(self._store) > self._maxsize:
-            self._store.popitem(last=False)
+        self._rows += len(value[0])
+        while len(self._store) > self._maxsize or self._rows > self._max_rows:
+            _, (evicted, _) = self._store.popitem(last=False)
+            self._rows -= len(evicted)
 
     def clear(self) -> None:
         """Drop all cached entries."""
         self._store.clear()
+        self._rows = 0
 
     @property
     def size(self) -> int:

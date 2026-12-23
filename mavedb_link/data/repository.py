@@ -10,6 +10,8 @@ shim falls through to the live API on ``None``.
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import queue
 import re
@@ -28,6 +30,7 @@ from mavedb_link.identifiers import vrs_allele_id
 _TOKEN = re.compile(r"[A-Za-z0-9]+")
 
 
+_HGVS_COLUMNS = frozenset({"hgvs_nt", "hgvs_splice", "hgvs_pro"})
 _POOL_SIZE = 4
 _CLOSE_WAIT_S = 0.05
 
@@ -482,6 +485,31 @@ def _page_csv(csv_text: str, start: int, limit: int) -> str:
     header, rows = lines[0], lines[1:]
     page = rows[start : start + limit]
     return "\n".join([header, *page]) + "\n"
+
+
+def drop_na_hgvs_columns(text: str) -> str:
+    """Drop the HGVS columns that are entirely NA on a CSV page.
+
+    Mirrors what the live endpoint does for ``drop_na_columns=true``: only the three
+    HGVS columns are candidates, judged over the returned page.
+    """
+    rows = [row for row in csv.reader(io.StringIO(text)) if row]
+    if len(rows) < 2:
+        return text
+    header, body = rows[0], rows[1:]
+    dropped = {
+        i
+        for i, column in enumerate(header)
+        if column.strip() in _HGVS_COLUMNS
+        and all(i >= len(row) or row[i].strip() in ("", "NA") for row in body)
+    }
+    if not dropped:
+        return text
+    out = io.StringIO()
+    csv.writer(out, lineterminator="\n").writerows(
+        [cell for i, cell in enumerate(row) if i not in dropped] for row in rows
+    )
+    return out.getvalue()
 
 
 def _has_author(record: dict[str, Any], wanted_lower: list[str]) -> bool:

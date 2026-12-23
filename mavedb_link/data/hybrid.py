@@ -29,7 +29,7 @@ from mavedb_link.api.client import MaveDBClient
 from mavedb_link.config import MaveDBApiConfig
 from mavedb_link.data import provenance
 from mavedb_link.data.mapped_cache import MappedVariantCache
-from mavedb_link.data.repository import MirrorRepository
+from mavedb_link.data.repository import MirrorRepository, drop_na_hgvs_columns
 
 #: Sentinel: "the mirror does not answer this read" (vs a real ``None`` payload).
 _MISS = object()
@@ -62,7 +62,7 @@ class HybridClient(MaveDBClient):
 
     async def get_json(self, path: str, *, params: dict[str, Any] | None = None) -> Any:
         """Serve a GET-JSON read from the mirror when possible, else live."""
-        hit = self._mirror_json(path, params)
+        hit = await asyncio.to_thread(self._mirror_json, path, params)
         if hit is not _MISS:
             provenance.record("mirror", **self._mirror)
             return hit
@@ -73,7 +73,7 @@ class HybridClient(MaveDBClient):
         self, path: str, *, params: dict[str, Any] | None = None, accept: str = "text/csv"
     ) -> str:
         """Serve a GET-text (CSV) read from the mirror when possible, else live."""
-        hit = self._mirror_text(path, params)
+        hit = await asyncio.to_thread(self._mirror_text, path, params)
         if hit is not None:
             provenance.record("mirror", **self._mirror)
             return hit
@@ -93,15 +93,20 @@ class HybridClient(MaveDBClient):
         """
         if path.strip("/") == "score-sets/search":
             body = json or {}
-            records = self._repo.search_score_sets(
-                body.get("text"), targets=body.get("targets"), authors=body.get("authors")
+            records = await asyncio.to_thread(
+                self._repo.search_score_sets,
+                body.get("text"),
+                targets=body.get("targets"),
+                authors=body.get("authors"),
             )
             provenance.record("mirror", **self._mirror)
             return {"scoreSets": records, "numScoreSets": len(records)}
         if path.strip("/") == "experiments/search":
             body = json or {}
             if not body.get("text") and not body.get("authors"):
-                records = self._repo.all_experiments()
+                records = [
+                    _live_experiment(r) for r in await asyncio.to_thread(self._repo.all_experiments)
+                ]
                 provenance.record("mirror", **self._mirror)
                 return {"experiments": records, "numExperiments": len(records)}
         provenance.record("live")
@@ -197,23 +202,23 @@ class HybridClient(MaveDBClient):
         """
         if self._mapped_cache is None:
             return await self._fetch_live_mapped_variants(score_set_urn)
-        hit = self._mapped_cache_get(score_set_urn)
+        hit = await asyncio.to_thread(self._mapped_cache_get, score_set_urn)
         if hit is not None:
             provenance.record("live")
             return hit
         lock = self._mapped_inflight.setdefault(score_set_urn, asyncio.Lock())
         try:
             async with lock:
-                hit = self._mapped_cache_get(score_set_urn)
+                hit = await asyncio.to_thread(self._mapped_cache_get, score_set_urn)
                 if hit is not None:
                     provenance.record("live")
                     return hit
-                record = self._repo.score_set_record(score_set_urn)
+                record = await asyncio.to_thread(self._repo.score_set_record, score_set_urn)
                 if isinstance(record, dict) and record.get("mappingState") == "failed":
                     items: list[dict[str, Any]] = []
                 else:
                     items = await self._fetch_live_mapped_variants(score_set_urn)
-                self._mapped_cache_put(score_set_urn, items)
+                await asyncio.to_thread(self._mapped_cache_put, score_set_urn, items)
                 return items
         finally:
             if self._mapped_inflight.get(score_set_urn) is lock and not lock.locked():
@@ -266,22 +271,24 @@ class HybridClient(MaveDBClient):
             )
 
     def _cached_vrs_for_hgvs(self, core: str, *, gene: str | None = None) -> list[dict[str, Any]]:
-        rows: list[dict[str, Any]] = []
+        by_set: dict[str, list[str]] = {}  # read each cached set once, not once per variant
         for candidate in self._repo.hgvs_variant_urns(core, gene=gene):
-            variant_urn = str(candidate.get("variant_urn") or "")
-            score_set_urn = str(candidate.get("score_set_urn") or "")
+            by_set.setdefault(str(candidate.get("score_set_urn") or ""), []).append(
+                str(candidate.get("variant_urn") or "")
+            )
+        rows: list[dict[str, Any]] = []
+        for score_set_urn, variant_urns in by_set.items():
             cached = self._mapped_cache_get(score_set_urn)
-            if cached is None:
-                continue
-            vrs = _vrs_for_variant(cached, variant_urn)
-            if vrs:
-                rows.append(
-                    {
-                        "variant_urn": variant_urn,
-                        "score_set_urn": score_set_urn,
-                        "vrs_id": vrs,
-                    }
-                )
+            for variant_urn in variant_urns if cached else ():
+                vrs = _vrs_for_variant(cached or [], variant_urn)
+                if vrs:
+                    rows.append(
+                        {
+                            "variant_urn": variant_urn,
+                            "score_set_urn": score_set_urn,
+                            "vrs_id": vrs,
+                        }
+                    )
         return rows
 
     # --- mirror routing -------------------------------------------------------
@@ -294,7 +301,7 @@ class HybridClient(MaveDBClient):
             return record if record is not None else _MISS
         if len(parts) == 2 and parts[0] == "experiments" and parts[1] != "search":
             record = self._repo.experiment_record(parts[1])
-            return record if record is not None else _MISS
+            return _live_experiment(record) if record is not None else _MISS
         return _MISS
 
     def _mirror_text(self, path: str, params: dict[str, Any] | None) -> str | None:
@@ -303,10 +310,20 @@ class HybridClient(MaveDBClient):
         if len(parts) == 3 and parts[0] == "score-sets" and parts[2] in ("scores", "counts"):
             start = int((params or {}).get("start", 0))
             limit = int((params or {}).get("limit", 1000))
-            if parts[2] == "scores":
-                return self._repo.scores_csv(parts[1], start=start, limit=limit)
-            return self._repo.counts_csv(parts[1], start=start, limit=limit)
+            read = self._repo.scores_csv if parts[2] == "scores" else self._repo.counts_csv
+            page = read(parts[1], start=start, limit=limit)
+            if page is not None and (params or {}).get("drop_na_columns"):
+                return drop_na_hgvs_columns(page)
+            return page
         return None
+
+
+def _live_experiment(record: dict[str, Any]) -> dict[str, Any]:
+    """Add the live record's ``numScoreSets`` count, which the bulk dump omits."""
+    urns = record.get("scoreSetUrns")
+    if record.get("numScoreSets") is None and isinstance(urns, list):
+        return {**record, "numScoreSets": len(urns)}
+    return record
 
 
 def mirror_status(client: object) -> dict[str, Any]:
