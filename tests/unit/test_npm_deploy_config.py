@@ -99,7 +99,7 @@ def test_npm_compose_overlay_matches_gene_foundry_fleet_contract() -> None:
     assert compose.exists()
     text = compose.read_text(encoding="utf-8")
 
-    assert "name: mavedb-link-npm" in text
+    assert "name: mavedb-link\n" in text
     assert "container_name: mavedb-link-npm" in text
     assert 'expose:\n      - "8000"' in text
     assert "MAVEDB_LINK_TRANSPORT: unified" in text

@@ -1,4 +1,4 @@
-name: mavedb-link-npm
+name: mavedb-link
 
 # Deploy pulls the released, attested image; it never builds from source.
 # Pin a digest, not a tag: there is no `latest`, and only a digest is immutable.
@@ -12,7 +12,7 @@ name: mavedb-link-npm
 
 services:
   mavedb_data_init:
-    image: ${MAVEDB_LINK_IMAGE:?Set MAVEDB_LINK_IMAGE to ghcr.io/berntpopp/mavedb-link@sha256:<digest>}
+    image: ${GF_IMAGE:-${MAVEDB_LINK_IMAGE}}
     pull_policy: missing
     entrypoint: ["mavedb-link-data", "pull"]
     environment:
@@ -56,7 +56,7 @@ services:
     networks: [mavedb_link_internal_net]
 
   mavedb_link:
-    image: ${MAVEDB_LINK_IMAGE:?Set MAVEDB_LINK_IMAGE to ghcr.io/berntpopp/mavedb-link@sha256:<digest>}
+    image: ${GF_IMAGE:-${MAVEDB_LINK_IMAGE}}
     pull_policy: missing
     container_name: mavedb-link-npm
     depends_on:
@@ -117,11 +117,17 @@ services:
 
 volumes:
   mavedb-data:
+    # C5: pinned to the exact production volume name (overridable via GF_DATA_VOLUME).
+    name: ${GF_DATA_VOLUME:-mavedb-data-data-2026-06-24-s4-r3-app-v0512}
 
 networks:
   mavedb_link_internal_net:
     driver: bridge
     name: mavedb_link_internal_net
+    # C6: shared project network uses its assigned fleet subnet registry block.
+    ipam:
+      config:
+        - subnet: ${GF_INTERNAL_SUBNET:-10.251.6.0/28}
   npm_proxy_network:
     external: true
     name: ${NPM_SHARED_NETWORK_NAME:-npm_default}
