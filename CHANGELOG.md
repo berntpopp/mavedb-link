@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.6] - 2026-12-28
+
+### Changed
+
+- Migrate `docker/docker-compose.npm.yml` to GeneFoundry Deploy Contract Standard v1: literal
+  project name `mavedb-link` (C2), fleet-wide `${GF_IMAGE:-${MAVEDB_LINK_IMAGE}}` image
+  reference (C3), explicit production volume name
+  `${GF_DATA_VOLUME:-mavedb-data-data-2026-06-24-s4-r3-app-v0512}` (C5), and subnet registry
+  block `${GF_INTERNAL_SUBNET:-10.251.6.0/28}` on the shared internal network (C6).
+
 ## [0.10.5] - 2026-12-23
 
 ### Changed
